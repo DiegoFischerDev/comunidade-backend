@@ -1,4 +1,7 @@
-import { formatJobOfferWhatsappText } from './job-offer-format.util';
+import {
+  formatJobOfferWhatsappText,
+  isJobOfferWhatsappRepostText,
+} from './job-offer-format.util';
 
 describe('formatJobOfferWhatsappText', () => {
   it('formata mensagem padronizada com empresa e contactos', () => {
@@ -80,5 +83,21 @@ describe('formatJobOfferWhatsappText', () => {
     expect(text.length).toBeLessThanOrEqual(1024);
     expect(text).toContain('Mais detalhes:');
     expect(text).toContain('/ofertas-trabalho/9');
+  });
+
+  it('isJobOfferWhatsappRepostText reconhece o template republicado', () => {
+    const text = formatJobOfferWhatsappText({
+      publicNumber: 42,
+      jobFunction: 'Recepcionista',
+      city: 'Porto',
+      company: 'Hotel',
+      summary: 'Turnos rotativos.',
+      advertiserContacts: [{ type: 'phone', value: '912345678' }],
+    });
+    expect(isJobOfferWhatsappRepostText(text)).toBe(true);
+    expect(isJobOfferWhatsappRepostText('Vaga urgente em Lisboa, CV para rh@x.pt')).toBe(
+      false,
+    );
+    expect(isJobOfferWhatsappRepostText('')).toBe(false);
   });
 });

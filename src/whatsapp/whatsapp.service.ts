@@ -599,14 +599,15 @@ export class WhatsAppService {
   }
 
   private rememberAutomatedSend(number: string, text: string, media = false): void {
-    if (!number || number.includes('@')) return;
+    if (!number) return;
+    // Grupos (@g.us): whatsappPeer extrai os dígitos do JID — eco/circuit por grupo.
     const peer = whatsappPeer(number);
     if (text.trim()) this.outboundGuard.rememberText(peer, text);
     if (media) this.outboundGuard.rememberMedia(peer);
   }
 
   private forgetAutomatedSend(number: string, text: string, media = false): void {
-    if (!number || number.includes('@')) return;
+    if (!number) return;
     const peer = whatsappPeer(number);
     if (text.trim()) this.outboundGuard.forgetText(peer, text);
     if (media) this.outboundGuard.forgetMedia(peer);
@@ -639,6 +640,14 @@ export class WhatsAppService {
       return;
     }
 
+    const bodyText = (text ?? '').toString();
+    if (!bodyText.trim()) {
+      const msg = 'sendText: texto vazio; envio bloqueado (anti-loop).';
+      this.logger.warn(msg);
+      if (requireDelivery) throw new Error(msg);
+      return;
+    }
+
     const peer = whatsappPeer(number);
     if (!this.outboundGuard.allowSend(peer)) {
       const msg = `Circuit-breaker anti-loop aberto para WA ${number}; envio bloqueado.`;
@@ -649,7 +658,7 @@ export class WhatsAppService {
 
     const attempts = this.resolveSendInstances(opts?.preferredInstance);
     let lastError = '';
-    this.rememberAutomatedSend(number, text);
+    this.rememberAutomatedSend(number, bodyText);
     let delivered = false;
 
     const reqSignal = this.evolutionRequestSignal();
@@ -660,7 +669,7 @@ export class WhatsAppService {
           const res = await fetch(`${base}/message/sendText/${instance}`, {
             method: 'POST',
             headers: { apikey: key, 'content-type': 'application/json' },
-            body: JSON.stringify({ number, text }),
+            body: JSON.stringify({ number, text: bodyText }),
             ...(reqSignal ? { signal: reqSignal } : {}),
           });
           if (res.ok) {
@@ -672,7 +681,9 @@ export class WhatsAppService {
               this.logger.error(
                 `Circuit-breaker anti-loop WA ${number}: ${count} envios na janela — pausando conversa.`,
               );
-              await this.pauseConversationForAntiLoop(number);
+              if (!number.includes('@')) {
+                await this.pauseConversationForAntiLoop(number);
+              }
             }
             if (i > 0) {
               this.logger.warn(
@@ -692,7 +703,7 @@ export class WhatsAppService {
         throw new Error(lastError || 'Evolution sendText falhou.');
       }
     } finally {
-      if (!delivered) this.forgetAutomatedSend(number, text);
+      if (!delivered) this.forgetAutomatedSend(number, bodyText);
     }
   }
 
@@ -823,6 +834,14 @@ export class WhatsAppService {
       return;
     }
 
+    const peer = whatsappPeer(number);
+    if (!this.outboundGuard.allowSend(peer)) {
+      const msg = `Circuit-breaker anti-loop aberto para WA ${number}; envio bloqueado.`;
+      this.logger.warn(msg);
+      if (requireDelivery) throw new Error(msg);
+      return;
+    }
+
     const attempts = this.resolveSendInstances(params.preferredInstance);
     let lastError = '';
 
@@ -880,6 +899,16 @@ export class WhatsAppService {
           if (res.ok) {
             delivered = true;
             await this.rememberAutomatedResponse(res);
+            const { tripped, count } =
+              this.outboundGuard.recordSuccessfulSend(peer);
+            if (tripped) {
+              this.logger.error(
+                `Circuit-breaker anti-loop WA ${number}: ${count} envios na janela (sendMedia).`,
+              );
+              if (!number.includes('@')) {
+                await this.pauseConversationForAntiLoop(number);
+              }
+            }
             if (i > 0) {
               this.logger.warn(
                 `sendMedia entregue via instância de reserva: ${instance}`,

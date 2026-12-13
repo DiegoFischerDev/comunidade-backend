@@ -9,6 +9,18 @@ import { formatJobOfferDetailsUrl } from './job-offer-public-url.util';
 /** Limite típico de legenda de imagem no WhatsApp. */
 export const JOB_OFFER_WHATSAPP_IMAGE_CAPTION_MAX = 1024;
 
+/**
+ * Detecta republicações nossas no grupo destino (evita re-ingerir e reenviar em loop).
+ * Casa com o rodapé de `formatJobOfferWhatsappText`.
+ */
+export function isJobOfferWhatsappRepostText(text: string): boolean {
+  const t = (text ?? '').trim();
+  if (!t) return false;
+  if (/\/ofertas-trabalho\/\d+/i.test(t)) return true;
+  if (/mais detalhes\s*:/i.test(t) && /ofertas-trabalho/i.test(t)) return true;
+  return false;
+}
+
 /** Mensagem padronizada republicada no grupo WhatsApp de destino. */
 export function formatJobOfferWhatsappText(
   offer: {

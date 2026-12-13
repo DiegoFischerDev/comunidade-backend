@@ -22,6 +22,7 @@ import { UpdateJobOfferWhatsappDestinationDto } from './dto/update-job-offer-wha
 import {
   JOB_OFFER_WHATSAPP_IMAGE_CAPTION_MAX,
   formatJobOfferWhatsappText,
+  isJobOfferWhatsappRepostText,
 } from './job-offer-format.util';
 import { validateParsedJobOffer } from './job-offer-parse-validation.util';
 import {
@@ -135,6 +136,7 @@ export class JobOfferWhatsappService {
 
   async createScan(dto: CreateJobOfferWhatsappScanDto) {
     const sourceGroupJid = dto.sourceGroupJid.trim();
+    await this.assertGroupNotUsedAsDestination(sourceGroupJid);
     const monitoredNumbers = (dto.monitoredNumbers ?? [])
       .map((n) => canonicalPhoneDigits(n) || digitsOnly(n))
       .filter((n) => n.length > 0);
@@ -184,7 +186,9 @@ export class JobOfferWhatsappService {
       data.sourceTitle = dto.sourceTitle.trim() || null;
     }
     if (typeof dto.sourceGroupJid === 'string') {
-      data.sourceGroupJid = dto.sourceGroupJid.trim();
+      const nextJid = dto.sourceGroupJid.trim();
+      await this.assertGroupNotUsedAsDestination(nextJid);
+      data.sourceGroupJid = nextJid;
     }
     if (Array.isArray(dto.monitoredNumbers)) {
       const nums = dto.monitoredNumbers
@@ -244,6 +248,7 @@ export class JobOfferWhatsappService {
 
   async createDestination(dto: CreateJobOfferWhatsappDestinationDto) {
     const destGroupJid = dto.destGroupJid.trim();
+    await this.assertGroupNotUsedAsScan(destGroupJid);
     let destTitle = dto.destTitle?.trim() || null;
     if (!destTitle) {
       destTitle = await this.whatsapp.getGroupSubject(destGroupJid);
@@ -288,6 +293,7 @@ export class JobOfferWhatsappService {
       if (!jid) {
         throw new BadRequestException('Grupo de destino inválido.');
       }
+      await this.assertGroupNotUsedAsScan(jid);
       data.destGroupJid = jid;
     }
     if (typeof dto.destTitle === 'string') {
@@ -397,6 +403,17 @@ export class JobOfferWhatsappService {
     const kind = dto.kind ?? 'text';
     if (!groupJid) return { ok: true, status: 'ignored_no_group' };
 
+    // Barreira anti-loop: nunca processar mensagens do grupo de destino
+    // (republicar → webhook → re-ingerir → republicar).
+    const isDestinationGroup =
+      (await this.prisma.jobOfferWhatsappDestination.count({
+        where: { destGroupJid: groupJid, active: true },
+      })) > 0;
+    if (isDestinationGroup) {
+      this.logIngestOutcome('ignored_destination_group', groupJid, kind, text);
+      return { ok: true, status: 'ignored_destination_group' };
+    }
+
     const scans = await this.prisma.jobOfferWhatsappScan.findMany({
       where: { sourceGroupJid: groupJid, active: true },
       select: scanSelect,
@@ -418,6 +435,12 @@ export class JobOfferWhatsappService {
       return { ok: true, status: 'ignored_empty' };
     }
 
+    // Segunda barreira: texto já no formato que nós enviamos ao grupo próprio.
+    if (text && isJobOfferWhatsappRepostText(text)) {
+      this.logIngestOutcome('ignored_own_repost', groupJid, kind, text);
+      return { ok: true, status: 'ignored_own_repost' };
+    }
+
     const destinations = await this.prisma.jobOfferWhatsappDestination.findMany({
       where: { active: true },
       select: destinationSelect,
@@ -429,6 +452,31 @@ export class JobOfferWhatsappService {
     }
     this.logIngestOutcome(lastStatus, groupJid, kind, text);
     return { ok: true, status: lastStatus };
+  }
+
+  /** Impede configurar o mesmo JID como origem e destino (feedback loop). */
+  private async assertGroupNotUsedAsDestination(groupJid: string): Promise<void> {
+    const clash = await this.prisma.jobOfferWhatsappDestination.findFirst({
+      where: { destGroupJid: groupJid },
+      select: { id: true, destTitle: true },
+    });
+    if (clash) {
+      throw new BadRequestException(
+        'Este grupo já é destino de ofertas. Não pode ser origem de scan (risco de loop).',
+      );
+    }
+  }
+
+  private async assertGroupNotUsedAsScan(groupJid: string): Promise<void> {
+    const clash = await this.prisma.jobOfferWhatsappScan.findFirst({
+      where: { sourceGroupJid: groupJid },
+      select: { id: true, sourceTitle: true },
+    });
+    if (clash) {
+      throw new BadRequestException(
+        'Este grupo já é origem de scan. Não pode ser destino (risco de loop).',
+      );
+    }
   }
 
   /** Ativa com JOB_OFFER_WHATSAPP_LOG_INGEST=1 no servidor. */
@@ -621,7 +669,11 @@ export class JobOfferWhatsappService {
     }
 
     const activeDestinations = destinations.filter(
-      (d) => d.active && d.destGroupJid.trim().length > 0,
+      (d) =>
+        d.active &&
+        d.destGroupJid.trim().length > 0 &&
+        // Nunca republicar no mesmo grupo de onde veio a mensagem.
+        d.destGroupJid.trim() !== scan.sourceGroupJid.trim(),
     );
 
     try {
@@ -722,7 +774,13 @@ export class JobOfferWhatsappService {
     const hasImage = Boolean(input.imageUrl);
     const waText = formatJobOfferWhatsappText(input.offer, {
       maxLength: hasImage ? JOB_OFFER_WHATSAPP_IMAGE_CAPTION_MAX : 4000,
-    });
+    }).trim();
+
+    if (!waText) {
+      throw new Error(
+        'Mensagem WhatsApp da oferta ficou vazia; envio bloqueado (anti-loop).',
+      );
+    }
 
     if (!hasImage) {
       await this.whatsapp.sendText(input.destGroupJid, waText, {
